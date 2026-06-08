@@ -109,15 +109,8 @@ fn kahn_sort(tasks: &[TaskData]) -> Vec<String> {
     result
 }
 
-#[pyfunction]
-fn score_tasks<'py>(
-    py: Python<'py>,
-    tasks: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
-    let task_data = parse_tasks(tasks)?;
-    let items: Vec<Bound<'py, PyAny>> = tasks.iter().collect();
-
-    let topo = kahn_sort(&task_data);
+fn score_tasks_impl(task_data: &[TaskData]) -> Vec<(f64, usize)> {
+    let topo = kahn_sort(task_data);
     let topo_pos: HashMap<&str, usize> = topo
         .iter()
         .enumerate()
@@ -138,6 +131,19 @@ fn score_tasks<'py>(
 
     indexed_scores
         .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    indexed_scores
+}
+
+#[pyfunction]
+fn score_tasks<'py>(
+    py: Python<'py>,
+    tasks: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let task_data = parse_tasks(tasks)?;
+    let items: Vec<Bound<'py, PyAny>> = tasks.iter().collect();
+
+    let indexed_scores = score_tasks_impl(&task_data);
 
     let result = PyList::empty_bound(py);
     for (score, idx) in &indexed_scores {
@@ -190,10 +196,162 @@ fn topological_sort<'py>(
     Ok(PyList::new_bound(py, sorted.iter().map(String::as_str)))
 }
 
+// CANONICAL agent-routing table. Order is precedence (first match wins) and the
+// keyword sets are deduplicated so no keyword appears in two categories.
+// This MUST stay byte-for-byte in sync with `_AGENT_KEYWORDS` in src/server.py.
+// Backend is last because ".py"/"api" are the broadest signals.
+static AGENT_KEYWORDS: &[(&str, &[&str])] = &[
+    (
+        "frontend",
+        &[
+            ".tsx", ".jsx", ".ts", ".css", ".html", "react", "next", "component", "page", "ui",
+            "style", "render", "view", "template",
+        ],
+    ),
+    (
+        "database",
+        &[
+            ".sql", "migration", "alembic", "sqlalchemy", "orm", "schema", "table", "index",
+            "postgres", "sqlite", "mongo", "query", "database", "db",
+        ],
+    ),
+    (
+        "ai_pipeline",
+        &[
+            "agent", "langchain", "langgraph", "celery", "llm", "prompt", "embedding", "pipeline",
+            "model", "train", "inference", "dataset", "etl", "ml",
+        ],
+    ),
+    (
+        "infrastructure",
+        &[
+            "dockerfile", ".yml", ".yaml", "docker", "kubernetes", "helm", "terraform", "ci", "cd",
+            "deploy", "devops", "cloud", "cargo", "rust", "build", "infra",
+        ],
+    ),
+    (
+        "backend",
+        &[
+            ".py", "api", "fastapi", "rest", "endpoint", "server", "router", "auth", "route",
+            "handler", "middleware", "http", "request", "response",
+        ],
+    ),
+];
+
+#[pyfunction]
+fn route_to_agent(task: &Bound<'_, PyDict>) -> PyResult<String> {
+    if let Some(v) = task.get_item("agent_type")? {
+        let s = v.extract::<String>()?;
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+
+    let description = task
+        .get_item("description")?
+        .and_then(|v| v.extract::<String>().ok())
+        .unwrap_or_default();
+
+    // `target_files` is a list of paths from every real caller (eng_team architect,
+    // dispatcher, etc.). Join it into the haystack; tolerate a bare string defensively.
+    let target_files = task
+        .get_item("target_files")?
+        .and_then(|v| {
+            v.downcast::<PyList>()
+                .ok()
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|i| i.extract::<String>().ok())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .or_else(|| v.extract::<String>().ok())
+        })
+        .unwrap_or_default();
+
+    let haystack = format!("{} {}", description, target_files).to_lowercase();
+
+    for (agent, keywords) in AGENT_KEYWORDS {
+        if keywords.iter().any(|kw| haystack.contains(kw)) {
+            return Ok(agent.to_string());
+        }
+    }
+
+    Ok("generic".to_string())
+}
+
+#[pyfunction]
+fn plan_sprint<'py>(
+    py: Python<'py>,
+    backlog: &Bound<'py, PyList>,
+    budget: Option<usize>,
+    time_limit: Option<f64>,
+) -> PyResult<Bound<'py, PyList>> {
+    let task_data = parse_tasks(backlog)?;
+    let items: Vec<Bound<'py, PyAny>> = backlog.iter().collect();
+
+    let indexed_scores = score_tasks_impl(&task_data);
+
+    let max_tasks = budget.unwrap_or(usize::MAX);
+    let max_hours = time_limit.unwrap_or(f64::INFINITY);
+
+    // Greedy selection by score within the budget — collect indices into task_data.
+    let mut selected: Vec<usize> = Vec::new();
+    let mut total_hours = 0.0_f64;
+    for (_score, idx) in &indexed_scores {
+        if selected.len() >= max_tasks {
+            break;
+        }
+        let orig = items[*idx].downcast::<PyDict>()?;
+        let hours = orig
+            .get_item("estimated_hours")?
+            .and_then(|v| v.extract::<f64>().ok())
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(1.0);
+        if total_hours + hours > max_hours {
+            continue;
+        }
+        total_hours += hours;
+        selected.push(*idx);
+    }
+
+    // Drop any selected task whose in-backlog dependencies weren't also selected,
+    // so the sprint never contains a task that can't run. Repeat to fixpoint
+    // (dropping a task can orphan its dependents).
+    let backlog_ids: HashSet<&str> = task_data.iter().map(|t| t.id.as_str()).collect();
+    loop {
+        let selected_ids: HashSet<&str> =
+            selected.iter().map(|&i| task_data[i].id.as_str()).collect();
+        let before = selected.len();
+        selected.retain(|&i| {
+            task_data[i].dependencies.iter().all(|d| {
+                !backlog_ids.contains(d.as_str()) || selected_ids.contains(d.as_str())
+            })
+        });
+        if selected.len() == before {
+            break;
+        }
+    }
+
+    let score_of: HashMap<usize, f64> =
+        indexed_scores.iter().map(|(s, i)| (*i, *s)).collect();
+    let result = PyList::empty_bound(py);
+    for idx in &selected {
+        let orig = items[*idx].downcast::<PyDict>()?;
+        let new_d = orig.copy()?;
+        new_d.set_item("score", score_of[idx])?;
+        result.append(&new_d)?;
+    }
+
+    Ok(result)
+}
+
 #[pymodule]
 fn decisions_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(score_tasks, m)?)?;
     m.add_function(wrap_pyfunction!(build_dependency_graph, m)?)?;
     m.add_function(wrap_pyfunction!(topological_sort, m)?)?;
+    m.add_function(wrap_pyfunction!(route_to_agent, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_sprint, m)?)?;
     Ok(())
 }
